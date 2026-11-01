@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Marshal each batch of packets from `gather_outbound` in one `spawn_blocking` instead of one per packet, cutting the write loop's blocking-pool round trips (and the pool's lock contention) by the batch size; packet order and the read loop's fairness are unchanged [#941](https://github.com/webrtc-rs/webrtc/pull/941)
 * Use the new algorithm in crc crate for better throughput [#569](https://github.com/webrtc-rs/webrtc/pull/569)
 
 ## v0.8.0

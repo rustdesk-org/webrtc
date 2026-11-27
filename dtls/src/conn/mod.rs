@@ -109,6 +109,9 @@ pub struct DTLSConn {
 
 type UtilResult<T> = std::result::Result<T, util::Error>;
 
+/// Decrypted application-data records buffered between the reader task and `read()`.
+const DECRYPTED_CHANNEL_CAPACITY: usize = 64;
+
 #[async_trait]
 impl Conn for DTLSConn {
     async fn connect(&self, _addr: SocketAddr) -> UtilResult<()> {
@@ -281,7 +284,10 @@ impl DTLSConn {
             )
         };
 
-        let (decrypted_tx, decrypted_rx) = mpsc::channel(1);
+        // Room for a burst of decrypted records. With capacity 1 the reader task and the
+        // consumer (SCTP's read_loop) woke each other for every ~1.2 KB record; memory
+        // stays bounded, and SCTP's receive window still applies the real backpressure.
+        let (decrypted_tx, decrypted_rx) = mpsc::channel(DECRYPTED_CHANNEL_CAPACITY);
         let (handshake_tx, handshake_rx) = mpsc::channel(1);
         let (handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
         let (packet_tx, mut packet_rx) = mpsc::channel(1);
@@ -464,7 +470,7 @@ impl DTLSConn {
             return Err(Error::ErrHandshakeInProgress);
         }
 
-        let pkts = vec![Packet {
+        let mut pkt = Packet {
             record: RecordLayer::new(
                 PROTOCOL_VERSION1_2,
                 self.get_local_epoch(),
@@ -472,7 +478,24 @@ impl DTLSConn {
             ),
             should_encrypt: true,
             reset_local_sequence_number: false,
-        }];
+        };
+
+        // Application data after the handshake goes out from here rather than through the
+        // writer task: that task only takes the same two locks (sequence number, cipher
+        // suite) before sending, and the round trip through packet_tx plus a fresh reply
+        // channel cost two task wake-ups per record - a record per ~1.2 KB SCTP packet in a
+        // bulk transfer. Handshake and alert records still go through the writer task.
+        if duration.is_none() {
+            let raw = DTLSConn::process_packet(
+                &self.state.local_sequence_number,
+                &self.state.cipher_suite,
+                &mut pkt,
+            )
+            .await?;
+            self.conn.send(&raw).await?;
+            return Ok(p.len());
+        }
+        let pkts = vec![pkt];
 
         if let Some(d) = duration {
             let timer = tokio::time::sleep(d);

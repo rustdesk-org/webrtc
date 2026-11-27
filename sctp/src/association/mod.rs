@@ -520,53 +520,30 @@ impl Association {
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
-            let net_conn = Arc::clone(&net_conn);
-            let bytes_sent = Arc::clone(&bytes_sent);
-            let name2 = Arc::clone(&name);
-            let done2 = Arc::clone(&done);
-            let mut buffer = None;
-            for raw in packets {
-                let mut buf = buffer
-                    .take()
-                    .unwrap_or_else(|| BytesMut::with_capacity(16 * 1024));
-
-                // We do the marshalling work in a blocking task here for a reason:
-                // If we don't tokio tends to run the write_loop and read_loop of one connection on the same OS thread
-                // This means that even though we release the lock above, the read_loop isn't able to take it, simply because it is not being scheduled by tokio
-                // Doing it this way, tokio schedules this work on a dedicated blocking thread, this future is suspended, and the read_loop can make progress
-                match tokio::task::spawn_blocking(move || raw.marshal_to(&mut buf).map(|_| buf))
-                    .await
-                {
-                    Ok(Ok(mut buf)) => {
-                        let raw = buf.as_ref();
-                        if let Err(err) = net_conn.send(raw.as_ref()).await {
-                            log::warn!("[{}] failed to write packets on net_conn: {}", name2, err);
-                            done2.store(true, Ordering::Relaxed)
-                        } else {
-                            bytes_sent.fetch_add(raw.len(), Ordering::SeqCst);
-                        }
-
-                        // Reuse allocation. Have to use options, since spawn blocking can't borrow, has to take ownership.
-                        buf.clear();
-                        buffer = Some(buf);
-                    }
-                    Ok(Err(err)) => {
-                        log::warn!("[{}] failed to serialize a packet: {:?}", name2, err);
-                    }
-                    Err(err) => {
-                        if err.is_cancelled() {
-                            log::debug!(
-                                "[{}] task cancelled while serializing a packet: {:?}",
-                                name,
-                                err
-                            );
-                            break 'outer;
-                        } else {
-                            log::error!("[{}] panic while serializing a packet: {:?}", name, err);
-                        }
-                    }
+            // Marshal inline, one reused buffer per batch. Upstream ran each packet's
+            // marshal_to (a header write, a payload copy and a CRC32c) on tokio's blocking
+            // pool so the read_loop could take the association lock; but the lock is already
+            // released above, and the hand-off cost a thread wake-up and a futex round trip
+            // per ~1.2 KB packet - most of the sender's CPU in a bulk transfer. Yield every
+            // YIELD_EVERY packets so a long batch still lets the read_loop (SACKs) run on a
+            // runtime with a single worker.
+            const YIELD_EVERY: usize = 64;
+            let mut buf = BytesMut::with_capacity(16 * 1024);
+            for (i, raw) in packets.into_iter().enumerate() {
+                buf.clear();
+                if let Err(err) = raw.marshal_to(&mut buf) {
+                    log::warn!("[{}] failed to serialize a packet: {:?}", name, err);
+                    continue;
                 }
-                //log::debug!("[{}] sending {} bytes done", name, raw.len());
+                if let Err(err) = net_conn.send(buf.as_ref()).await {
+                    log::warn!("[{}] failed to write packets on net_conn: {}", name, err);
+                    done.store(true, Ordering::Relaxed);
+                    break 'outer;
+                }
+                bytes_sent.fetch_add(buf.len(), Ordering::SeqCst);
+                if (i + 1) % YIELD_EVERY == 0 {
+                    tokio::task::yield_now().await;
+                }
             }
 
             if !continue_loop {

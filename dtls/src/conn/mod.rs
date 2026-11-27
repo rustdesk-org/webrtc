@@ -485,7 +485,7 @@ impl DTLSConn {
         // suite) before sending, and the round trip through packet_tx plus a fresh reply
         // channel cost two task wake-ups per record - a record per ~1.2 KB SCTP packet in a
         // bulk transfer. Handshake and alert records still go through the writer task.
-        if duration.is_none() {
+        let Some(d) = duration else {
             let raw = DTLSConn::process_packet(
                 &self.state.local_sequence_number,
                 &self.state.cipher_suite,
@@ -494,21 +494,15 @@ impl DTLSConn {
             .await?;
             self.conn.send(&raw).await?;
             return Ok(p.len());
-        }
+        };
         let pkts = vec![pkt];
-
-        if let Some(d) = duration {
-            let timer = tokio::time::sleep(d);
-            tokio::pin!(timer);
-
-            tokio::select! {
-                result = self.write_packets(pkts) => {
-                    result?;
-                }
-                _ = timer.as_mut() => return Err(Error::ErrDeadlineExceeded),
+        let timer = tokio::time::sleep(d);
+        tokio::pin!(timer);
+        tokio::select! {
+            result = self.write_packets(pkts) => {
+                result?;
             }
-        } else {
-            self.write_packets(pkts).await?;
+            _ = timer.as_mut() => return Err(Error::ErrDeadlineExceeded),
         }
 
         Ok(p.len())

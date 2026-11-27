@@ -511,6 +511,13 @@ impl Association {
         log::debug!("[{}] write_loop entered", name);
         let done = Arc::new(AtomicBool::new(false));
         let name = Arc::new(name);
+        // Marshal buffer, reused for every packet of every batch.
+        let mut buf = BytesMut::with_capacity(16 * 1024);
+        // A failed send is treated as a lost packet (SCTP retransmits it); only a run of
+        // MAX_SEND_FAILURES in a row, i.e. a dead transport, ends the association. Sends now
+        // leave in bursts, and a burst can hit a transient error such as ENOBUFS on macOS.
+        const MAX_SEND_FAILURES: u32 = 32;
+        let mut send_failures = 0u32;
 
         'outer: while !done.load(Ordering::Relaxed) {
             //log::debug!("[{}] gather_outbound begin", name);
@@ -528,7 +535,6 @@ impl Association {
             // YIELD_EVERY packets so a long batch still lets the read_loop (SACKs) run on a
             // runtime with a single worker.
             const YIELD_EVERY: usize = 64;
-            let mut buf = BytesMut::with_capacity(16 * 1024);
             for (i, raw) in packets.into_iter().enumerate() {
                 buf.clear();
                 if let Err(err) = raw.marshal_to(&mut buf) {
@@ -536,10 +542,16 @@ impl Association {
                     continue;
                 }
                 if let Err(err) = net_conn.send(buf.as_ref()).await {
-                    log::warn!("[{}] failed to write packets on net_conn: {}", name, err);
-                    done.store(true, Ordering::Relaxed);
-                    break 'outer;
+                    send_failures += 1;
+                    if send_failures >= MAX_SEND_FAILURES {
+                        log::warn!("[{}] failed to write packets on net_conn: {}", name, err);
+                        done.store(true, Ordering::Relaxed);
+                        break 'outer;
+                    }
+                    log::debug!("[{}] packet lost on send: {}", name, err);
+                    continue;
                 }
+                send_failures = 0;
                 bytes_sent.fetch_add(buf.len(), Ordering::SeqCst);
                 if (i + 1) % YIELD_EVERY == 0 {
                     tokio::task::yield_now().await;

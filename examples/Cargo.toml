@@ -33,6 +33,11 @@ rand = "0.8"
 memchr = "2.1.1"
 
 [[example]]
+name = "rd-throughput"
+path = "examples/rd-throughput/rd-throughput.rs"
+bench = false
+
+[[example]]
 name = "rc-cycle"
 path = "examples/rc-cycle/rc-cycle.rs"
 bench = false

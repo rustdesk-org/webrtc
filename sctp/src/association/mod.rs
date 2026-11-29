@@ -529,7 +529,7 @@ impl Association {
             // per ~1.2 KB packet - most of the sender's CPU in a bulk transfer. Yield every
             // YIELD_EVERY packets so a long batch still lets the read_loop (SACKs) run on a
             // runtime with a single worker. Unlike the blocking task, a panic in marshal_to
-            // is not contained here; marshal_to has no panicking path.
+            // is not contained here; none was found in the packet and DATA-chunk paths.
             const YIELD_EVERY: usize = 64;
             for (i, raw) in packets.into_iter().enumerate() {
                 buf.clear();

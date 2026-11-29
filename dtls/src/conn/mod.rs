@@ -485,6 +485,9 @@ impl DTLSConn {
         // suite) before sending, and the round trip through packet_tx plus a fresh reply
         // channel cost two task wake-ups per record - a record per ~1.2 KB SCTP packet in a
         // bulk transfer. Handshake and alert records still go through the writer task.
+        // Sequence numbers stay unique, but records from concurrent writers may reach the
+        // wire out of order, which DTLS allows. Dropping this future part-way skips a
+        // sequence number without sending the record.
         let Some(d) = duration else {
             let raw = DTLSConn::process_packet(
                 &self.state.local_sequence_number,

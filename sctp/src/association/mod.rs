@@ -513,11 +513,6 @@ impl Association {
         let name = Arc::new(name);
         // Marshal buffer, reused for every packet of every batch.
         let mut buf = BytesMut::with_capacity(16 * 1024);
-        // A failed send is treated as a lost packet (SCTP retransmits it); only a run of
-        // MAX_SEND_FAILURES in a row, i.e. a dead transport, ends the association. Sends now
-        // leave in bursts, and a burst can hit a transient error such as ENOBUFS on macOS.
-        const MAX_SEND_FAILURES: u32 = 32;
-        let mut send_failures = 0u32;
 
         'outer: while !done.load(Ordering::Relaxed) {
             //log::debug!("[{}] gather_outbound begin", name);
@@ -527,13 +522,14 @@ impl Association {
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
-            // Marshal inline, one reused buffer per batch. Upstream ran each packet's
+            // Marshal inline into the reused buffer. Upstream ran each packet's
             // marshal_to (a header write, a payload copy and a CRC32c) on tokio's blocking
             // pool so the read_loop could take the association lock; but the lock is already
             // released above, and the hand-off cost a thread wake-up and a futex round trip
             // per ~1.2 KB packet - most of the sender's CPU in a bulk transfer. Yield every
             // YIELD_EVERY packets so a long batch still lets the read_loop (SACKs) run on a
-            // runtime with a single worker.
+            // runtime with a single worker. Unlike the blocking task, a panic in marshal_to
+            // is not contained here; marshal_to has no panicking path.
             const YIELD_EVERY: usize = 64;
             for (i, raw) in packets.into_iter().enumerate() {
                 buf.clear();
@@ -541,17 +537,12 @@ impl Association {
                     log::warn!("[{}] failed to serialize a packet: {:?}", name, err);
                     continue;
                 }
+                // A send error ends the association, as before.
                 if let Err(err) = net_conn.send(buf.as_ref()).await {
-                    send_failures += 1;
-                    if send_failures >= MAX_SEND_FAILURES {
-                        log::warn!("[{}] failed to write packets on net_conn: {}", name, err);
-                        done.store(true, Ordering::Relaxed);
-                        break 'outer;
-                    }
-                    log::debug!("[{}] packet lost on send: {}", name, err);
-                    continue;
+                    log::warn!("[{}] failed to write packets on net_conn: {}", name, err);
+                    done.store(true, Ordering::Relaxed);
+                    break 'outer;
                 }
-                send_failures = 0;
                 bytes_sent.fetch_add(buf.len(), Ordering::SeqCst);
                 if (i + 1) % YIELD_EVERY == 0 {
                     tokio::task::yield_now().await;

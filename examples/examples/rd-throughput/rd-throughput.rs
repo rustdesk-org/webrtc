@@ -3,7 +3,8 @@
 //! client default), messages just under the 64 KiB max message size written back to back.
 //!
 //! Prints wall time, MB/s and the process CPU time spent (user + system, from
-//! /proc/self/stat), so CPU per byte can be compared between builds.
+//! /proc/self/stat, Linux and Android only, assuming 100 clock ticks per second; elsewhere
+//! it prints 0), so CPU per byte can be compared between builds.
 //!
 //! usage: cargo run --release --example rd-throughput -- [MiB=128] [workers=2] [cc=0]
 
@@ -22,7 +23,7 @@ use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::RTCPeerConnection;
 
-/// RustDesk fragments at the 65536-byte SCTP max message size minus its 1-byte header.
+/// Just under the 65535-byte data-channel message limit, leaving a byte for RustDesk's header.
 const MSG: usize = 65535 - 1;
 
 /// utime + stime of this process, in seconds.

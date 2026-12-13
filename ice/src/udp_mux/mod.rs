@@ -203,6 +203,10 @@ impl UDPMuxDefault {
                                 }
                             }
                             Err(Error::Io(err)) if err.0.kind() == ErrorKind::TimedOut => continue,
+                            Err(err) if crate::util::is_icmp_recv_error(&err) => {
+                                log::debug!("Ignoring ICMP error on the UDP mux: {}", err);
+                                continue;
+                            }
                             Err(err) => {
                                 log::error!("Could not read udp packet: {}", err);
                                 break;

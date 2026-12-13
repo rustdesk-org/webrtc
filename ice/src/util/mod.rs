@@ -20,6 +20,26 @@ use crate::agent::agent_config::{InterfaceFilterFn, IpFilterFn};
 use crate::error::*;
 use crate::network_type::*;
 
+/// Whether a receive error on an ICE UDP socket only reports an ICMP error
+/// for an earlier send, so the socket is still fine to read.
+///
+/// On Windows an ICMP "port unreachable" for a datagram the socket sent fails
+/// the socket's next `recv_from` with WSAECONNRESET (10054), unless
+/// SIO_UDP_CONNRESET is turned off. A connectivity check to an address that
+/// does not answer (a remote server-reflexive candidate behind a NAT that does
+/// not hairpin, a stale port) makes exactly such an ICMP error. Treating it as
+/// fatal ends the receive loop, after which the agent never sees another
+/// packet on that candidate, even from pairs that work.
+pub(crate) fn is_icmp_recv_error(err: &util::Error) -> bool {
+    matches!(
+        err,
+        util::Error::Io(e) if matches!(
+            e.0.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+        )
+    )
+}
+
 pub fn create_addr(_network: NetworkType, ip: IpAddr, port: u16) -> SocketAddr {
     /*if network.is_tcp(){
         return &net.TCPAddr{IP: ip, Port: port}

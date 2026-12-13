@@ -1139,6 +1139,15 @@ impl AgentInternal {
                             n = num;
                             src_addr = src;
                        }
+                       Err(err) if is_icmp_recv_error(&err) => {
+                            log::debug!(
+                                "[{}]: ignoring ICMP error on {}: {}",
+                                self.get_name(),
+                                addr,
+                                err
+                            );
+                            continue;
+                       }
                        Err(err) => return Err(Error::Other(err.to_string())),
                    }
                },

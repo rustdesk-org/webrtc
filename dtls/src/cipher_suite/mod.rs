@@ -172,12 +172,12 @@ pub fn cipher_suite_for_id(id: CipherSuiteId) -> Result<Box<dyn CipherSuite + Se
 }
 
 // CipherSuites we support in order of preference
+// RustDesk: the two AES-GCM suites only. The RustDesk releases with WebRTC (1.5.0 to 1.5.5) have
+// both in their defaults; a configuration can still ask for another suite by id.
 pub(crate) fn default_cipher_suites() -> Vec<Box<dyn CipherSuite + Send + Sync>> {
     vec![
         Box::new(CipherSuiteAes128GcmSha256::new(false)),
-        Box::new(CipherSuiteAes256CbcSha::new(false)),
         Box::new(CipherSuiteAes128GcmSha256::new(true)),
-        Box::new(CipherSuiteAes256CbcSha::new(true)),
     ]
 }
 

@@ -1528,6 +1528,22 @@ async fn test_cipher_suite_configuration() -> Result<()> {
             None,
         ),
         (
+            "Default CipherSuites against a CBC-only client",
+            vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha],
+            vec![],
+            Some(Error::ErrAlertFatalOrClose),
+            Some(Error::ErrCipherSuiteNoIntersection),
+            None,
+        ),
+        (
+            "Default CipherSuites against a CBC-only server",
+            vec![],
+            vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha],
+            Some(Error::ErrAlertFatalOrClose),
+            Some(Error::ErrCipherSuiteNoIntersection),
+            None,
+        ),
+        (
             "Valid CipherSuites CCM specified",
             vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm],
             vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm],

@@ -688,22 +688,45 @@ impl AgentInternal {
         }
     }
 
+    /// The remote candidate at `addr`: the first one at the address, except that on the controlling agent a signaled
+    /// host or server-reflexive candidate wins over a peer-reflexive one that was learned there first. With
+    /// trickle ICE the peer's checks often arrive before its candidates do, so the address is first learned as
+    /// peer-reflexive, and the candidate signaled for it later is added beside it (their types differ). Were the
+    /// peer-reflexive one returned, every answer to a check on the signaled candidate's pairs would be credited to the
+    /// peer-reflexive pair, the signaled pairs would never succeed, and nomination would wait for
+    /// `prflx_acceptance_min_wait` (a second by default) instead of taking the host pair at once.
     pub(crate) async fn find_remote_candidate(
         &self,
         network_type: NetworkType,
         addr: SocketAddr,
     ) -> Option<Arc<dyn Candidate + Send + Sync>> {
-        let (ip, port) = (addr.ip(), addr.port());
+        let (ip, port) = (addr.ip().to_string(), addr.port());
 
         let remote_candidates = self.remote_candidates.lock().await;
+        let mut first = None;
         if let Some(cands) = remote_candidates.get(&network_type) {
             for c in cands {
-                if c.address() == ip.to_string() && c.port() == port {
-                    return Some(c.clone());
+                if c.address() == ip && c.port() == port {
+                    if first.is_none() {
+                        // Only the controlling agent waits on a candidate's type before nominating. The controlled
+                        // agent keeps a pending nomination on the pair a request named, so it keeps the first match.
+                        if c.candidate_type() != CandidateType::PeerReflexive
+                            || !self.is_controlling.load(Ordering::SeqCst)
+                        {
+                            return Some(c.clone());
+                        }
+                        first = Some(c.clone());
+                    } else if matches!(
+                        c.candidate_type(),
+                        CandidateType::Host | CandidateType::ServerReflexive
+                    ) {
+                        // By default these two types wait less than a peer-reflexive one, and a relay one longer.
+                        return Some(c.clone());
+                    }
                 }
             }
         }
-        None
+        first
     }
 
     pub(crate) async fn send_binding_request(
@@ -972,7 +995,28 @@ impl AgentInternal {
 
         if let Some(rc) = remote_candidate {
             rc.seen(false);
+            self.seen_remote_address(local.network_type(), remote).await;
         }
+    }
+
+    /// Records traffic from `addr` on every remote candidate at that address, and returns
+    /// whether there is one. `find_remote_candidate` can credit a signaled candidate over a
+    /// peer-reflexive one at the same address, but a pair using the peer-reflexive one may
+    /// already be selected, and its liveness is judged by its own remote candidate. Both name
+    /// the same transport address, so both are refreshed.
+    async fn seen_remote_address(&self, network_type: NetworkType, addr: SocketAddr) -> bool {
+        let (ip, port) = (addr.ip().to_string(), addr.port());
+        let remote_candidates = self.remote_candidates.lock().await;
+        let mut found = false;
+        if let Some(cands) = remote_candidates.get(&network_type) {
+            for c in cands {
+                if c.address() == ip && c.port() == port {
+                    c.seen(false);
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     /// Processes non STUN traffic from a remote candidate, and returns true if it is an actual
@@ -982,12 +1026,7 @@ impl AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
     ) -> bool {
-        self.find_remote_candidate(local.network_type(), remote)
-            .await
-            .is_some_and(|remote_candidate| {
-                remote_candidate.seen(false);
-                true
-            })
+        self.seen_remote_address(local.network_type(), remote).await
     }
 
     /// Sets the credentials of the remote agent.

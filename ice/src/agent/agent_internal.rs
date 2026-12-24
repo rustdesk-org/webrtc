@@ -688,7 +688,8 @@ impl AgentInternal {
         }
     }
 
-    /// The remote candidate at `addr`. A signaled candidate wins over a peer-reflexive one at the same address: with
+    /// The remote candidate at `addr`: the first one at the address, except that on the controlling agent a signaled
+    /// host or server-reflexive candidate wins over a peer-reflexive one that was learned there first. With
     /// trickle ICE the peer's checks often arrive before its candidates do, so the address is first learned as
     /// peer-reflexive, and the candidate signaled for it later is added beside it (their types differ). Were the
     /// peer-reflexive one returned, every answer to a check on the signaled candidate's pairs would be credited to the
@@ -702,18 +703,30 @@ impl AgentInternal {
         let (ip, port) = (addr.ip().to_string(), addr.port());
 
         let remote_candidates = self.remote_candidates.lock().await;
-        let mut peer_reflexive = None;
+        let mut first = None;
         if let Some(cands) = remote_candidates.get(&network_type) {
             for c in cands {
                 if c.address() == ip && c.port() == port {
-                    if c.candidate_type() != CandidateType::PeerReflexive {
+                    if first.is_none() {
+                        // Only the controlling agent waits on a candidate's type before nominating. The controlled
+                        // agent keeps a pending nomination on the pair a request named, so it keeps the first match.
+                        if c.candidate_type() != CandidateType::PeerReflexive
+                            || !self.is_controlling.load(Ordering::SeqCst)
+                        {
+                            return Some(c.clone());
+                        }
+                        first = Some(c.clone());
+                    } else if matches!(
+                        c.candidate_type(),
+                        CandidateType::Host | CandidateType::ServerReflexive
+                    ) {
+                        // By default these two types wait less than a peer-reflexive one, and a relay one longer.
                         return Some(c.clone());
                     }
-                    peer_reflexive.get_or_insert_with(|| c.clone());
                 }
             }
         }
-        peer_reflexive
+        first
     }
 
     pub(crate) async fn send_binding_request(
@@ -987,7 +1000,7 @@ impl AgentInternal {
     }
 
     /// Records traffic from `addr` on every remote candidate at that address, and returns
-    /// whether there is one. `find_remote_candidate` credits a signaled candidate over a
+    /// whether there is one. `find_remote_candidate` can credit a signaled candidate over a
     /// peer-reflexive one at the same address, but a pair using the peer-reflexive one may
     /// already be selected, and its liveness is judged by its own remote candidate. Both name
     /// the same transport address, so both are refreshed.

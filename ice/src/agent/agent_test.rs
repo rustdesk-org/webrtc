@@ -330,6 +330,7 @@ async fn test_handle_peer_reflexive_udp_pflx_candidate() -> Result<()> {
 #[tokio::test]
 async fn test_signaled_candidate_wins_over_peer_reflexive_at_same_address() -> Result<()> {
     let a = Agent::new(AgentConfig::default()).await?;
+    a.internal.is_controlling.store(true, Ordering::SeqCst);
     let addr = SocketAddr::from_str("172.17.0.3:999")?;
 
     let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
@@ -410,6 +411,7 @@ async fn test_selected_peer_reflexive_pair_stays_alive_after_signaled_candidate(
         ..Default::default()
     })
     .await?;
+    a.internal.is_controlling.store(true, Ordering::SeqCst);
     let addr = SocketAddr::from_str("172.17.0.3:999")?;
     let base_config = |address: &str, port: u16| CandidateBaseConfig {
         network: "udp".to_owned(),
@@ -474,6 +476,133 @@ async fn test_selected_peer_reflexive_pair_stays_alive_after_signaled_candidate(
         );
     }
 
+    a.close().await?;
+    Ok(())
+}
+
+/// A relay candidate waits longer before nomination than a peer-reflexive one, so one signaled for an address first
+/// learned as peer-reflexive does not take the address over.
+#[tokio::test]
+async fn test_signaled_relay_candidate_leaves_peer_reflexive_at_same_address() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    a.internal.is_controlling.store(true, Ordering::SeqCst);
+    let base_config = || CandidateBaseConfig {
+        network: "udp".to_owned(),
+        address: "172.17.0.3".to_owned(),
+        port: 999,
+        component: 1,
+        ..Default::default()
+    };
+    let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidatePeerReflexiveConfig {
+            base_config: base_config(),
+            rel_addr: "".to_owned(),
+            rel_port: 0,
+        }
+        .new_candidate_peer_reflexive()?,
+    );
+    a.internal.add_remote_candidate(&prflx).await;
+    let relay: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateRelayConfig {
+            base_config: base_config(),
+            rel_addr: "".to_owned(),
+            rel_port: 0,
+            relay_client: None,
+        }
+        .new_candidate_relay()?,
+    );
+    a.internal.add_remote_candidate(&relay).await;
+    let found = a
+        .internal
+        .find_remote_candidate(NetworkType::Udp4, SocketAddr::from_str("172.17.0.3:999")?)
+        .await
+        .expect("a remote candidate");
+    assert_eq!(found.candidate_type(), CandidateType::PeerReflexive);
+
+    a.close().await?;
+    Ok(())
+}
+
+/// On the controlled side a nominating request arrives on a peer-reflexive pair whose own check has not succeeded
+/// yet; the signaled candidate for the same address is added; then the answer to that check arrives. The answer has
+/// to reach the pair that holds the nomination.
+#[tokio::test]
+async fn test_nomination_on_peer_reflexive_pair_survives_signaled_candidate() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    let addr = SocketAddr::from_str("172.17.0.3:999")?;
+    let base_config = |address: &str, port: u16| CandidateBaseConfig {
+        network: "udp".to_owned(),
+        address: address.to_owned(),
+        port,
+        component: 1,
+        ..Default::default()
+    };
+    let local: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: base_config("192.168.0.2", 777),
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidatePeerReflexiveConfig {
+            base_config: base_config("172.17.0.3", 999),
+            rel_addr: "".to_owned(),
+            rel_port: 0,
+        }
+        .new_candidate_peer_reflexive()?,
+    );
+    a.internal.add_remote_candidate(&prflx).await;
+    a.internal
+        .add_pair(Arc::clone(&local), Arc::clone(&prflx))
+        .await;
+    // The nominating request found the pair not yet succeeded (ControlledSelector::handle_binding_request).
+    let p = a
+        .internal
+        .find_pair(&local, &prflx)
+        .await
+        .expect("the pair");
+    p.nominate_on_binding_success.store(true, Ordering::SeqCst);
+    // Its triggered check is outstanding.
+    let tid = TransactionId::new();
+    a.internal
+        .pending_binding_requests
+        .lock()
+        .await
+        .push(BindingRequest {
+            timestamp: Instant::now(),
+            transaction_id: tid,
+            destination: addr,
+            is_use_candidate: false,
+        });
+    // The signaled candidate for the same address arrives before the answer.
+    let host: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: base_config("172.17.0.3", 999),
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    a.internal.add_remote_candidate(&host).await;
+    a.internal
+        .add_pair(Arc::clone(&local), Arc::clone(&host))
+        .await;
+    // The answer arrives; handle_inbound names the remote candidate by the source address.
+    let remote = a
+        .internal
+        .find_remote_candidate(NetworkType::Udp4, addr)
+        .await
+        .expect("a remote candidate");
+    let mut m = Message::new();
+    m.build(&[Box::new(BINDING_SUCCESS), Box::new(tid)])?;
+    a.internal
+        .handle_success_response(&m, &local, &remote, addr)
+        .await;
+    assert!(
+        a.internal.agent_conn.get_selected_pair().is_some(),
+        "the nominated pair was never selected (answer credited to the {} candidate)",
+        remote.candidate_type()
+    );
     a.close().await?;
     Ok(())
 }

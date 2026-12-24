@@ -770,6 +770,35 @@ async fn sack_chunk(
     a.process_fast_retransmission(cum, htna, advanced)
 }
 
+// A chunk sent just before the system clock is set back carries a wall-clock stamp that is later
+// than the time its ack arrives. The ack still has to be processed: the association must not
+// fail over a clock change.
+#[tokio::test]
+async fn test_sack_for_chunks_sent_before_the_clock_was_set_back() -> Result<()> {
+    let mut a = create_client_association_internal();
+    inflight_10_to_16(&mut a);
+    a.min_tsn2measure_rtt = 10;
+    for tsn in 10..=16 {
+        if let Some(c) = a.inflight_queue.get_mut(tsn) {
+            c.since = std::time::SystemTime::now() + Duration::from_secs(10);
+            c.sent_at = Instant::now() - Duration::from_secs(1);
+        }
+    }
+
+    // 10..=12 by the cumulative ack, 14 and 15 by a gap block.
+    sack(&mut a, 12, &[(2, 3)]).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 12);
+    assert_eq!(a.inflight_queue.get(14).map(|c| c.acked), Some(true));
+    // `sent_at` is a second back: that is the round trip to measure.
+    assert!(
+        (900..60_000).contains(&a.rto_mgr.srtt),
+        "srtt {}",
+        a.rto_mgr.srtt
+    );
+
+    Ok(())
+}
+
 // Only chunks sent after a chunk's latest transmission count as evidence against it: TSN 10
 // was resent after 11 and 12 went out, so their acks say nothing about the resend.
 #[tokio::test]
@@ -923,7 +952,7 @@ async fn test_assoc_no_congestion_control_reordering_window_withholds_evidence()
     let mut a = create_client_association_internal();
     a.no_congestion_control = true;
     inflight_10_to_16(&mut a);
-    // The chunks' RTT samples are near zero here; hold srtt where the window needs it.
+    // The chunks' send stamps are not real here; hold srtt where the window needs it.
     a.rto_mgr.srtt = 12;
     a.rto_mgr.no_update = true;
     a.reo_wnd_mult = 1;

@@ -482,6 +482,36 @@ async fn test_assoc_handle_init() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_assoc_late_init_keeps_the_association() -> Result<()> {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        name: "client".to_owned(),
+    });
+    a.set_state(AssociationState::Established);
+    a.peer_verification_tag = 5678;
+    let peer_last_tsn = a.peer_last_tsn;
+    let mut init = ChunkInit {
+        initial_tsn: 1234,
+        num_outbound_streams: 1001,
+        num_inbound_streams: 1002,
+        initiate_tag: 5678,
+        advertised_receiver_window_credit: 512 * 1024,
+        ..Default::default()
+    };
+    init.set_supported_extensions();
+    let chunk: Box<dyn Chunk + Send + Sync> = Box::new(init);
+
+    a.handle_chunk(&Packet::default(), &chunk).await?;
+
+    assert_eq!(a.get_state(), AssociationState::Established);
+    assert_eq!(a.peer_last_tsn, peer_last_tsn);
+    assert!(a.control_queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_assoc_max_message_size_default() -> Result<()> {
     let mut a = create_association_internal(Config {
         net_conn: Arc::new(DumbConn {}),

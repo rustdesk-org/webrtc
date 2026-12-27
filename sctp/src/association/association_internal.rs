@@ -712,6 +712,14 @@ impl AssociationInternal {
         // responding, the endpoint MUST send the INIT ACK back to the same
         // address that the original INIT (sent by this endpoint) was sent.
 
+        // Both sides send an INIT, so a late or resent one of the peer's can arrive after the
+        // association is up. It carries the peer's current tag, and the peer is past waiting for an
+        // INIT ACK. An error here would close.
+        if state == AssociationState::Established && i.initiate_tag == self.peer_verification_tag {
+            log::debug!("[{}] late INIT ignored", self.name);
+            return Ok(vec![]);
+        }
+
         if state != AssociationState::Closed
             && state != AssociationState::CookieWait
             && state != AssociationState::CookieEchoed

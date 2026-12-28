@@ -2635,6 +2635,38 @@ async fn test_assoc_delayed_ack_timer_rearms() -> Result<()> {
     Ok(())
 }
 
+/// Ticks the bridge from the side while a reader waits. A resend is counted when it is decided
+/// and reaches the bridge later: the write loop marshals it, and `Bridge::push` waits before it
+/// queues it. `Bridge::process` can find the bridge empty meanwhile and return.
+fn tick_alongside(br: &Arc<Bridge>) -> tokio::task::JoinHandle<()> {
+    let br = br.clone();
+    tokio::spawn(async move {
+        for _ in 0..3000 {
+            br.tick().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+}
+
+/// The tests below time retransmissions against 1ms sleeps. Windows ends a sleep on its 15.6ms
+/// clock tick unless the process asks for a finer one. The request holds for the whole test
+/// process, from the first of these tests that runs.
+#[cfg(windows)]
+fn fine_timer() {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the function takes an integer and has no other precondition.
+        let rc = unsafe { timeBeginPeriod(1) };
+        assert_eq!(rc, 0, "timeBeginPeriod(1)");
+    });
+}
+#[cfg(not(windows))]
+fn fine_timer() {}
+
 /// Ticks the bridge until the client counts `n` fast retransmissions, well short of T3-rtx.
 async fn tick_until_fast_retrans(br: &Arc<Bridge>, a0: &Association, n: u64) {
     for _ in 0..200 {
@@ -2657,6 +2689,7 @@ async fn tick_until_fast_retrans(br: &Arc<Bridge>, a0: &Association, n: u64) {
 // three chunks sent after it are acked, instead of waiting for T3-rtx.
 #[tokio::test]
 async fn test_assoc_no_congestion_control_fast_retransmits_a_lost_retransmission() -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
@@ -2715,10 +2748,12 @@ async fn test_assoc_no_congestion_control_fast_retransmits_a_lost_retransmission
         assert_eq!(a.stats.get_num_t3timeouts(), 0, "not by T3-rtx");
     }
 
-    br.process().await;
+    let ticker = tick_alongside(&br);
     let mut buf = vec![0u8; 3000];
     for i in 0..7 {
-        let (n, _) = s1.read_sctp(&mut buf).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), s1.read_sctp(&mut buf))
+            .await
+            .expect("data never arrived")?;
         assert_eq!(n, sbuf.len(), "unexpected length of received data");
         assert_eq!(
             u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
@@ -2726,6 +2761,13 @@ async fn test_assoc_no_congestion_control_fast_retransmits_a_lost_retransmission
             "unexpected received data"
         );
     }
+    {
+        let a = a0.association_internal.lock().await;
+        assert_eq!(a.stats.get_num_fast_retrans(), 2, "no resend after that");
+        assert_eq!(a.stats.get_num_t3timeouts(), 0, "delivered without T3-rtx");
+    }
+    ticker.abort();
+    br.process().await;
 
     close_association_pair(&br, a0, a1).await;
 
@@ -2754,6 +2796,7 @@ async fn tick_until_t3rtx(br: &Arc<Bridge>, a0: &Association, n: u64) {
 // chunk whose acks keep arriving late is resent for as long as chunks sent after it are acked.
 #[tokio::test]
 async fn test_assoc_no_congestion_control_caps_fast_retransmissions() -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
@@ -2841,10 +2884,12 @@ async fn test_assoc_no_congestion_control_caps_fast_retransmissions() -> Result<
         );
     }
 
-    br.process().await;
+    let ticker = tick_alongside(&br);
     let mut buf = vec![0u8; 3000];
     for i in 0..written {
-        let (n, _) = s1.read_sctp(&mut buf).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), s1.read_sctp(&mut buf))
+            .await
+            .expect("data never arrived")?;
         assert_eq!(n, sbuf.len(), "unexpected length of received data");
         assert_eq!(
             u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
@@ -2852,6 +2897,21 @@ async fn test_assoc_no_congestion_control_caps_fast_retransmissions() -> Result<
             "unexpected received data"
         );
     }
+    {
+        let a = a0.association_internal.lock().await;
+        assert_eq!(
+            a.stats.get_num_t3timeouts(),
+            1,
+            "delivered by the first T3-rtx"
+        );
+        assert_eq!(
+            a.stats.get_num_fast_retrans(),
+            NO_CC_FAST_RETRANS_LIMIT as u64,
+            "no fast retransmission past the cap"
+        );
+    }
+    ticker.abort();
+    br.process().await;
 
     close_association_pair(&br, a0, a1).await;
 
@@ -2864,6 +2924,7 @@ async fn test_assoc_no_congestion_control_caps_fast_retransmissions() -> Result<
 // floor is 100ms rather than 400: the tail is back in about 100ms, where it took 600.
 #[tokio::test]
 async fn test_assoc_no_congestion_control_recovers_a_tail_loss_fast() -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
@@ -2944,6 +3005,7 @@ async fn test_assoc_no_congestion_control_recovers_a_tail_loss_fast() -> Result<
 // send fires at t+100 and resends everything; restarted at t+60 it does not fire before t+160.
 #[tokio::test]
 async fn test_assoc_no_congestion_control_fast_retransmit_restarts_t3rtx() -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
@@ -2993,10 +3055,12 @@ async fn test_assoc_no_congestion_control_fast_retransmit_restarts_t3rtx() -> Re
         );
     }
 
-    br.process().await;
+    let ticker = tick_alongside(&br);
     let mut buf = vec![0u8; 3000];
     for i in 0..4u32 {
-        let (n, _) = s1.read_sctp(&mut buf).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), s1.read_sctp(&mut buf))
+            .await
+            .expect("data never arrived")?;
         assert_eq!(n, sbuf.len(), "unexpected length of received data");
         assert_eq!(
             u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
@@ -3004,6 +3068,12 @@ async fn test_assoc_no_congestion_control_fast_retransmit_restarts_t3rtx() -> Re
             "unexpected received data"
         );
     }
+    {
+        let a = a0.association_internal.lock().await;
+        assert_eq!(a.stats.get_num_t3timeouts(), 0, "delivered without T3-rtx");
+    }
+    ticker.abort();
+    br.process().await;
 
     close_association_pair(&br, a0, a1).await;
 
@@ -3018,6 +3088,7 @@ async fn test_assoc_no_congestion_control_fast_retransmit_restarts_t3rtx() -> Re
 #[tokio::test]
 async fn test_assoc_no_congestion_control_capped_chunk_reaches_t3rtx_under_fast_retransmissions(
 ) -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
@@ -3089,7 +3160,10 @@ async fn test_assoc_no_congestion_control_capped_chunk_reaches_t3rtx_under_fast_
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        for _ in 0..20 {
+        // By the clock: on a GitHub macOS runner a 1ms sleep took 3ms, and 20 of them made rounds
+        // of over 60ms, three in the 200ms.
+        let round_end = tokio::time::Instant::now() + Duration::from_millis(30);
+        while tokio::time::Instant::now() < round_end {
             br.tick().await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -3144,6 +3218,7 @@ async fn test_assoc_no_congestion_control_capped_chunk_reaches_t3rtx_under_fast_
 #[tokio::test]
 async fn test_assoc_no_congestion_control_fast_retransmit_restarts_t3rtx_while_shutting_down(
 ) -> Result<()> {
+    fine_timer();
     const SI: u16 = 6;
     let mut sbuf = vec![0u8; 1000];
     let (br, ca, cb) = Bridge::new(0, None, None);
